@@ -1522,8 +1522,38 @@ def _install_bot_client_message_wrappers(client) -> None:
         return
     original_send = client.send_message
     original_edit = client.edit_message
+    # Telegram flood-wait gate: once the bot is rate-limited, every further call
+    # only extends the problem and floods the logs, so fail fast until it expires.
+    flood = {"until": 0.0, "exc": None}
+
+    def _flood_check():
+        if flood["exc"] is not None and time.time() < flood["until"]:
+            raise flood["exc"]
+
+    def _flood_note(exc):
+        secs = int(getattr(exc, "seconds", 0) or 0)
+        if secs > 0:
+            flood["until"] = time.time() + secs
+            flood["exc"] = exc
+            log.warning("[flood-wait] bot rate-limited by Telegram for %ss; pausing sends/edits", secs)
 
     async def _prem_send(entity, message=None, **kwargs):
+        _flood_check()
+        try:
+            return await _prem_send_inner(entity, message, **kwargs)
+        except FloodWaitError as exc:
+            _flood_note(exc)
+            raise
+
+    async def _prem_edit(entity, message=None, text=None, **kwargs):
+        _flood_check()
+        try:
+            return await _prem_edit_inner(entity, message, text, **kwargs)
+        except FloodWaitError as exc:
+            _flood_note(exc)
+            raise
+
+    async def _prem_send_inner(entity, message=None, **kwargs):
         if isinstance(message, str) and message and kwargs.get("formatting_entities") is None:
             parse_mode = kwargs["parse_mode"] if "parse_mode" in kwargs else getattr(client, "parse_mode", "md")
             plain, entities = _apply_custom_emoji(message, parse_mode=parse_mode)
@@ -1532,7 +1562,7 @@ def _install_bot_client_message_wrappers(client) -> None:
                 return await original_send(entity, plain, formatting_entities=entities, **kwargs)
         return await original_send(entity, message, **kwargs)
 
-    async def _prem_edit(entity, message=None, text=None, **kwargs):
+    async def _prem_edit_inner(entity, message, text, **kwargs):
         candidate = text if text is not None else message
         if isinstance(candidate, str) and candidate and kwargs.get("formatting_entities") is None:
             parse_mode = kwargs["parse_mode"] if "parse_mode" in kwargs else getattr(client, "parse_mode", "md")
@@ -6397,6 +6427,8 @@ def attach_bot_handlers(bot: TelegramClient) -> None:
               formatting_entities=ents,
               buttons=buttons,
           )
+      except FloodWaitError:
+          raise
       except Exception as first_exc:
           log.warning("[owner-panel] formatted send failed chat_id=%s: %s", chat_id, first_exc)
           try:
@@ -6431,6 +6463,8 @@ def attach_bot_handlers(bot: TelegramClient) -> None:
                     buttons=buttons,
               )
               return
+          except FloodWaitError:
+              raise
           except Exception as exc:
               log.exception("[owner-panel] edit failed chat_id=%s message_id=%s; sending a new panel",
                             chat_id, mid)
