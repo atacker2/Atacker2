@@ -14,6 +14,7 @@ except Exception:
 import sys
 import json
 import asyncio
+import functools
 import logging
 import re
 import random
@@ -6520,6 +6521,47 @@ def attach_bot_handlers(bot: TelegramClient) -> None:
     """Register owner-only management panel with action-colored inline buttons."""
     from telethon import Button
 
+    # Telegram FloodWait on the bot blocks every send/edit, so handlers used to
+    # die with a generic "see log" alert (or nothing for /start). Wrap every
+    # handler so the user is told how long to wait; callback answers are not
+    # affected by the SendMessage flood limit.
+    _orig_bot_on = bot.on
+
+    def _bot_on_with_flood_notice(event_builder):
+        deco = _orig_bot_on(event_builder)
+
+        def _wrap(func):
+            @functools.wraps(func)
+            async def _guarded(event, *a, **kw):
+                try:
+                    return await func(event, *a, **kw)
+                except FloodWaitError as exc:
+                    secs = int(getattr(exc, "seconds", 0) or 0)
+                    mins = max(1, (secs + 59) // 60)
+                    log.warning("[flood-wait] handler %s blocked: %ss", getattr(func, "__name__", "?"), secs)
+                    if hasattr(event, "answer") and isinstance(event, events.CallbackQuery.Event):
+                        try:
+                            await event.answer(f"⏳ تلگرام ربات را موقتاً محدود کرده؛ حدود {mins} دقیقه دیگر دوباره تلاش کن.", alert=True)
+                        except Exception:
+                            pass
+                except RuntimeError as exc:
+                    cause = exc.__cause__
+                    if isinstance(cause, FloodWaitError):
+                        secs = int(getattr(cause, "seconds", 0) or 0)
+                        mins = max(1, (secs + 59) // 60)
+                        if isinstance(event, events.CallbackQuery.Event):
+                            try:
+                                await event.answer(f"⏳ تلگرام ربات را موقتاً محدود کرده؛ حدود {mins} دقیقه دیگر دوباره تلاش کن.", alert=True)
+                            except Exception:
+                                pass
+                        log.warning("[flood-wait] handler %s blocked: %ss", getattr(func, "__name__", "?"), secs)
+                    else:
+                        raise
+            return deco(_guarded)
+        return _wrap
+
+    bot.on = _bot_on_with_flood_notice
+
     if not getattr(Button, '_font_patched', False):
       from telethon.tl import types as _tl_types
       _orig_btn_inline = Button.inline
@@ -6668,6 +6710,8 @@ def attach_bot_handlers(bot: TelegramClient) -> None:
               # Keep the inline keyboard on fallback sends. A text-only fallback
               # looks like a live panel but leaves every visible button unusable.
               msg = await bot.send_message(chat_id, text, buttons=buttons)
+          except FloodWaitError:
+              raise
           except Exception as second_exc:
               log.exception("[owner-panel] send failed chat_id=%s", chat_id)
               raise RuntimeError(f"Could not send management panel: {second_exc}") from second_exc
